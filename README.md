@@ -34,6 +34,8 @@ This workflow automates structured highlight extraction while enforcing strict o
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 ### ASCII Flow Diagram
 
 ```text
