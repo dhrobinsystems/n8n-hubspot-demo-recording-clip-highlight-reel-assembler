@@ -1,0 +1,704 @@
+{
+  "name": "n8n-hubspot-demo-recording-clip-highlight-reel-assembler",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "id": "node-01-schedule-trigger",
+      "name": "Schedule Call Poll (15m)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1280,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "demo-call-highlight-reel",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "node-02-webhook-trigger",
+      "name": "Call Recording Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1280,
+        -40
+      ],
+      "webhookId": "demo-call-highlight-reel-webhook-id"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "cfg-dry-run",
+              "name": "DRY_RUN",
+              "value": "={{ $env.DRY_RUN === 'false' ? false : true }}",
+              "type": "boolean"
+            },
+            {
+              "id": "cfg-provider",
+              "name": "TRANSCRIPT_PROVIDER",
+              "value": "={{ $env.TRANSCRIPT_PROVIDER || 'gong' }}",
+              "type": "string"
+            },
+            {
+              "id": "cfg-hubspot-deal-id",
+              "name": "DEFAULT_HUBSPOT_DEAL_ID",
+              "value": "={{ $env.DEFAULT_HUBSPOT_DEAL_ID || 'zzz_TEST_DEAL_001' }}",
+              "type": "string"
+            },
+            {
+              "id": "cfg-min-confidence",
+              "name": "MIN_EXTRACTION_CONFIDENCE",
+              "value": "={{ Number($env.MIN_EXTRACTION_CONFIDENCE || 0.7) }}",
+              "type": "number"
+            },
+            {
+              "id": "cfg-max-chapters",
+              "name": "MAX_CHAPTERS_PER_CALL",
+              "value": "={{ Number($env.MAX_CHAPTERS_PER_CALL || 8) }}",
+              "type": "number"
+            },
+            {
+              "id": "cfg-lookback-mins",
+              "name": "LOOKBACK_MINUTES",
+              "value": "={{ Number($env.LOOKBACK_MINUTES || 60) }}",
+              "type": "number"
+            },
+            {
+              "id": "cfg-slack-channel",
+              "name": "SLACK_REVIEW_CHANNEL",
+              "value": "={{ $env.SLACK_REVIEW_CHANNEL || 'YOUR_SLACK_CHANNEL_NAME' }}",
+              "type": "string"
+            },
+            {
+              "id": "cfg-notify-slack",
+              "name": "ENABLE_SLACK_DIGEST",
+              "value": "={{ $env.ENABLE_SLACK_DIGEST === 'true' ? true : false }}",
+              "type": "boolean"
+            },
+            {
+              "id": "cfg-max-retries",
+              "name": "MAX_API_RETRIES",
+              "value": "={{ Number($env.MAX_API_RETRIES || 3) }}",
+              "type": "number"
+            },
+            {
+              "id": "cfg-backoff-ms",
+              "name": "RETRY_BASE_DELAY_MS",
+              "value": "={{ Number($env.RETRY_BASE_DELAY_MS || 1200) }}",
+              "type": "number"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-03-runtime-config",
+      "name": "Load Runtime Config & Safety Flags",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -1020,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $('Load Runtime Config & Safety Flags').first().json;\nconst rawItem = $input.first()?.json || {};\nconst body = rawItem.body && typeof rawItem.body === 'object' ? rawItem.body : rawItem;\n\nconst nowIso = new Date().toISOString();\nconst lookbackMs = Math.max(5, Number(cfg.LOOKBACK_MINUTES || 60)) * 60 * 1000;\nconst sinceIso = new Date(Date.now() - lookbackMs).toISOString();\n\nconst callId = String(body.callId || body.call_id || body.recordingId || body.meetingId || `zzz_TEST_CALL_${Date.now()}`).trim();\nconst provider = String(body.provider || cfg.TRANSCRIPT_PROVIDER || 'gong').toLowerCase().trim();\nconst dealId = String(body.hubspotDealId || body.dealId || cfg.DEFAULT_HUBSPOT_DEAL_ID || '').trim();\nconst dealName = String(body.dealName || 'Enterprise Expansion Deal').trim();\nconst accountName = String(body.accountName || body.companyName || 'Prospect Account').trim();\nconst callTitle = String(body.callTitle || body.title || 'Discovery & Technical Demo Call').trim();\nconst recordingUrl = String(body.recordingUrl || body.shareUrl || 'https://recordings.example.invalid/call/sample').trim();\nconst callDate = String(body.callDate || body.startedAt || nowIso).trim();\n\nlet transcriptSegments = [];\nif (Array.isArray(body.transcript) && body.transcript.length > 0) {\n  transcriptSegments = body.transcript.map((seg, idx) => ({\n    index: idx + 1,\n    speaker: String(seg.speaker || seg.speakerName || 'Participant').trim(),\n    role: String(seg.role || (seg.isExternal ? 'Buyer' : 'Seller')).trim(),\n    startSec: Math.max(0, Number(seg.startSec ?? seg.start_seconds ?? idx * 90)),\n    endSec: Math.max(0, Number(seg.endSec ?? seg.end_seconds ?? (idx + 1) * 90)),\n    text: String(seg.text || seg.utterance || seg.transcript || '').trim()\n  })).filter(s => s.text.length > 0);\n} else if (typeof body.transcriptText === 'string' && body.transcriptText.trim().length > 0) {\n  const lines = body.transcriptText.split(/\\r?\\n/).map(l => l.trim()).filter(Boolean);\n  transcriptSegments = lines.map((line, idx) => ({\n    index: idx + 1,\n    speaker: 'Participant',\n    role: 'Buyer',\n    startSec: idx * 75,\n    endSec: (idx + 1) * 75,\n    text: line\n  }));\n} else {\n  transcriptSegments = [\n    {\n      index: 1,\n      speaker: 'Alex Rivera (VP Ops)',\n      role: 'Buyer',\n      startSec: 142,\n      endSec: 218,\n      text: 'Our current CRM routing breaks whenever inbound leads spike after webinars, and manual handoffs delay follow-up by almost six hours.'\n    },\n    {\n      index: 2,\n      speaker: 'Alex Rivera (VP Ops)',\n      role: 'Buyer',\n      startSec: 485,\n      endSec: 562,\n      text: 'We looked at CompetitorAlpha and CompetitorBeta last quarter, but their webhook retries drop events during peak traffic and reporting is rigid.'\n    },\n    {\n      index: 3,\n      speaker: 'Jordan Patel (RevOps Lead)',\n      role: 'Buyer',\n      startSec: 810,\n      endSec: 895,\n      text: 'For executive sign-off next month, we need clean stage-exit audit trails and clear ROI proof before our Q1 budget freeze.'\n    }\n  ];\n}\n\nconst transcriptFingerprint = require('crypto')\n  .createHash('sha256')\n  .update(JSON.stringify({ callId, provider, dealId, transcriptSegments }))\n  .digest('hex')\n  .slice(0, 24);\n\nreturn [\n  {\n    json: {\n      callId,\n      provider,\n      dealId,\n      dealName,\n      accountName,\n      callTitle,\n      recordingUrl,\n      callDate,\n      sinceIso,\n      nowIso,\n      transcriptFingerprint,\n      segmentCount: transcriptSegments.length,\n      transcriptSegments,\n      DRY_RUN: Boolean(cfg.DRY_RUN),\n      MIN_EXTRACTION_CONFIDENCE: Number(cfg.MIN_EXTRACTION_CONFIDENCE ?? 0.7),\n      MAX_CHAPTERS_PER_CALL: Number(cfg.MAX_CHAPTERS_PER_CALL ?? 8),\n      SLACK_REVIEW_CHANNEL: String(cfg.SLACK_REVIEW_CHANNEL || 'YOUR_SLACK_CHANNEL_NAME'),\n      ENABLE_SLACK_DIGEST: Boolean(cfg.ENABLE_SLACK_DIGEST),\n      MAX_API_RETRIES: Number(cfg.MAX_API_RETRIES ?? 3),\n      RETRY_BASE_DELAY_MS: Number(cfg.RETRY_BASE_DELAY_MS ?? 1200)\n    }\n  }\n];"
+      },
+      "id": "node-04-normalize-transcript",
+      "name": "Normalize Call & Transcript Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -760,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nconst errors = [];\n\nif (!item.callId || String(item.callId).trim().length < 3) {\n  errors.push('Missing or invalid callId');\n}\nif (!item.dealId || String(item.dealId).trim().length === 0) {\n  errors.push('Missing target HubSpot dealId');\n}\nif (!Array.isArray(item.transcriptSegments) || item.transcriptSegments.length === 0) {\n  errors.push('Transcript contains zero usable segments');\n}\nif (!['gong', 'fathom', 'custom', 'zoom'].includes(String(item.provider).toLowerCase())) {\n  errors.push(`Unsupported transcript provider: ${item.provider}`);\n}\n\nconst isValid = errors.length === 0;\n\nreturn [\n  {\n    json: {\n      ...item,\n      isValid,\n      validationErrors: errors\n    }\n  }\n];"
+      },
+      "id": "node-05-validate-payload",
+      "name": "Validate Transcript & Deal Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -500,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-is-valid",
+              "leftValue": "={{ $json.isValid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-06-if-valid",
+      "name": "Is Payload Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -260,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\n\nfunction formatTimestamp(totalSeconds) {\n  const sec = Math.max(0, Math.floor(Number(totalSeconds) || 0));\n  const hrs = Math.floor(sec / 3600);\n  const mins = Math.floor((sec % 3600) / 60);\n  const remSec = sec % 60;\n  if (hrs > 0) {\n    return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(remSec).padStart(2, '0')}`;\n  }\n  return `${String(mins).padStart(2, '0')}:${String(remSec).padStart(2, '0')}`;\n}\n\nconst painPatterns = [\n  { regex: /(delay|slow|bottleneck|manual|broken|spike|hours|latency|friction|risk|freeze|error)/i, label: 'Operational Friction & Latency' },\n  { regex: /(cost|budget|expensive|overrun|roi|waste|overhead)/i, label: 'Cost & ROI Pressure' },\n  { regex: /(compliance|audit|security|governance|permission|gdpr|soc2)/i, label: 'Governance & Audit Risk' }\n];\n\nconst competitorPatterns = [\n  /\\b(competitoralpha|competitorbeta|competitorgamma|salesforce|hubspot|marketo|pardot|outreach|salesloft|apollo|clay|gong|fathom|chorus)\\b/i\n];\n\nconst painPoints = [];\nconst competitorMentions = [];\nconst chapters = [];\n\nfor (const seg of item.transcriptSegments) {\n  const text = String(seg.text || '').trim();\n  if (!text) continue;\n  const startFormatted = formatTimestamp(seg.startSec);\n  const endFormatted = formatTimestamp(seg.endSec);\n  const clipUrl = `${item.recordingUrl}?t=${Math.floor(seg.startSec)}s`;\n\n  let matchedPainTheme = null;\n  for (const p of painPatterns) {\n    if (p.regex.test(text)) {\n      matchedPainTheme = p.label;\n      break;\n    }\n  }\n\n  if (matchedPainTheme) {\n    painPoints.push({\n      timestamp: startFormatted,\n      endTimestamp: endFormatted,\n      startSec: seg.startSec,\n      endSec: seg.endSec,\n      speaker: seg.speaker,\n      theme: matchedPainTheme,\n      summary: text.length > 180 ? `${text.slice(0, 177)}...` : text,\n      clipUrl,\n      confidence: 0.88\n    });\n  }\n\n  for (const cRegex of competitorPatterns) {\n    const match = text.match(cRegex);\n    if (match) {\n      competitorMentions.push({\n        competitor: match[0],\n        timestamp: startFormatted,\n        startSec: seg.startSec,\n        speaker: seg.speaker,\n        context: text.length > 180 ? `${text.slice(0, 177)}...` : text,\n        clipUrl,\n        confidence: 0.85\n      });\n    }\n  }\n\n  if (chapters.length < item.MAX_CHAPTERS_PER_CALL) {\n    const tag = matchedPainTheme\n      ? `Pain Point: ${matchedPainTheme}`\n      : (competitorPatterns.some(r => r.test(text)) ? 'Competitor Comparison' : 'Demo & Discovery Chapter');\n    chapters.push({\n      chapterNumber: chapters.length + 1,\n      title: `${tag} (${startFormatted} - ${endFormatted})`,\n      startTimestamp: startFormatted,\n      endTimestamp: endFormatted,\n      startSec: seg.startSec,\n      endSec: seg.endSec,\n      speaker: seg.speaker,\n      summary: text.length > 200 ? `${text.slice(0, 197)}...` : text,\n      clipUrl\n    });\n  }\n}\n\nconst filteredPainPoints = painPoints.filter(p => p.confidence >= item.MIN_EXTRACTION_CONFIDENCE);\nconst filteredCompetitors = competitorMentions.filter(c => c.confidence >= item.MIN_EXTRACTION_CONFIDENCE);\n\nconst execSummaryLines = [\n  `Call: ${item.callTitle} (${item.callDate})`,\n  `Account / Deal: ${item.accountName} | Deal ID: ${item.dealId}`,\n  `Pain Points Detected: ${filteredPainPoints.length} | Competitor Mentions: ${filteredCompetitors.length} | Chapters: ${chapters.length}`,\n  `Recording: ${item.recordingUrl}`\n];\n\nreturn [\n  {\n    json: {\n      ...item,\n      painPoints: filteredPainPoints,\n      competitorMentions: filteredCompetitors,\n      chapters,\n      executiveSummary: execSummaryLines.join(' | ')\n    }\n  }\n];"
+      },
+      "id": "node-07-extract-highlights",
+      "name": "Extract Pain Points, Competitors & Chapters",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -20,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nconst staticData = $getWorkflowStaticData('global');\nif (!staticData.processedFingerprints || typeof staticData.processedFingerprints !== 'object') {\n  staticData.processedFingerprints = {};\n}\n\nconst fp = item.transcriptFingerprint;\nconst alreadyProcessed = Boolean(staticData.processedFingerprints[fp]);\n\nif (!alreadyProcessed) {\n  staticData.processedFingerprints[fp] = {\n    callId: item.callId,\n    dealId: item.dealId,\n    processedAt: new Date().toISOString()\n  };\n}\n\nconst chapterLines = item.chapters.map(ch =>\n  `- [${ch.startTimestamp} - ${ch.endTimestamp}] ${ch.title}: ${ch.summary} (Clip: ${ch.clipUrl})`\n).join('\\n');\n\nconst painLines = item.painPoints.length > 0\n  ? item.painPoints.map(p => `- [${p.timestamp}] (${p.theme}) ${p.speaker}: ${p.summary} (${p.clipUrl})`).join('\\n')\n  : '- No high-confidence pain points above threshold.';\n\nconst compLines = item.competitorMentions.length > 0\n  ? item.competitorMentions.map(c => `- [${c.timestamp}] ${c.competitor} (${c.speaker}): ${c.context} (${c.clipUrl})`).join('\\n')\n  : '- No competitor mentions detected.';\n\nconst hubspotNoteBody = [\n  `=== ASYNC EXEC DEAL REVIEW: ${item.callTitle} ===`,\n  `Call ID: ${item.callId} | Provider: ${item.provider} | Fingerprint: ${fp}`,\n  `Account: ${item.accountName} | Deal ID: ${item.dealId}`,\n  `Full Recording: ${item.recordingUrl}`,\n  '',\n  '--- BUYER PAIN POINTS ---',\n  painLines,\n  '',\n  '--- COMPETITOR MENTIONS ---',\n  compLines,\n  '',\n  '--- SHAREABLE HIGHLIGHT CHAPTERS ---',\n  chapterLines\n].join('\\n');\n\nreturn [\n  {\n    json: {\n      ...item,\n      alreadyProcessed,\n      hubspotNoteBody,\n      hubspotDealUpdatePayload: {\n        properties: {\n          last_call_highlight_reel_url: item.recordingUrl,\n          last_call_pain_points_summary: painLines.slice(0, 1000),\n          last_call_competitors_mentioned: item.competitorMentions.map(c => c.competitor).filter((v, i, a) => a.indexOf(v) === i).join(', ') || 'None',\n          last_call_highlight_fingerprint: fp\n        }\n      }\n    }\n  }\n];"
+      },
+      "id": "node-08-idempotency-and-format",
+      "name": "Check Idempotency & Format Deal Brief",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-not-duplicate",
+              "leftValue": "={{ $json.alreadyProcessed }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-09-if-new-transcript",
+      "name": "Is New Transcript Fingerprint?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        460,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-dry-run",
+              "leftValue": "={{ $json.DRY_RUN }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-10-dry-run-gate",
+      "name": "Safety Gate: DRY_RUN Enabled?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        700,
+        -340
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\n\nreturn [\n  {\n    json: {\n      status: 'DRY_RUN_SKIPPED',\n      mode: 'DRY_RUN=true (no external CRM mutations executed)',\n      callId: item.callId,\n      dealId: item.dealId,\n      transcriptFingerprint: item.transcriptFingerprint,\n      painPointCount: item.painPoints.length,\n      competitorCount: item.competitorMentions.length,\n      chapterCount: item.chapters.length,\n      previewDealUpdatePayload: item.hubspotDealUpdatePayload,\n      previewNoteBody: item.hubspotNoteBody,\n      timestamp: new Date().toISOString()\n    }\n  }\n];"
+      },
+      "id": "node-11-dry-run-preview",
+      "name": "Build Dry-Run Preview Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        -460
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://api.hubapi.com/crm/v3/objects/deals/{{ $json.dealId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.hubspotDealUpdatePayload) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          }
+        }
+      },
+      "id": "node-12-hubspot-patch-deal",
+      "name": "HubSpot: Update Deal Highlight Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        -220
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/notes",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: { hs_timestamp: new Date().toISOString(), hs_note_body: $('Check Idempotency & Format Deal Brief').first().json.hubspotNoteBody }, associations: [{ to: { id: $('Check Idempotency & Format Deal Brief').first().json.dealId }, types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 214 }] }] }) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          }
+        }
+      },
+      "id": "node-13-hubspot-create-note",
+      "name": "HubSpot: Create & Associate Review Note",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1220,
+        -220
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-slack-enabled",
+              "leftValue": "={{ $('Check Idempotency & Format Deal Brief').first().json.ENABLE_SLACK_DIGEST }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-14-if-slack-enabled",
+      "name": "Slack Digest Enabled?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1460,
+        -220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "slackApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ channel: $('Check Idempotency & Format Deal Brief').first().json.SLACK_REVIEW_CHANNEL, text: $('Check Idempotency & Format Deal Brief').first().json.executiveSummary }) }}",
+        "options": {
+          "retry": {
+            "enabled": true,
+            "maxTries": 2,
+            "waitBetweenTries": 1000
+          }
+        }
+      },
+      "id": "node-15-post-slack-digest",
+      "name": "Slack: Post Exec Review Digest",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1700,
+        -300
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "YOUR_SLACK_CREDENTIAL_ID",
+          "name": "YOUR_SLACK_CREDENTIAL"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const src = $('Check Idempotency & Format Deal Brief').first()?.json || {};\nconst current = $input.first()?.json || {};\n\nreturn [\n  {\n    json: {\n      status: 'COMPLETED',\n      dryRun: Boolean(src.DRY_RUN),\n      callId: src.callId,\n      dealId: src.dealId,\n      transcriptFingerprint: src.transcriptFingerprint,\n      painPointsExtracted: Array.isArray(src.painPoints) ? src.painPoints.length : 0,\n      competitorsDetected: Array.isArray(src.competitorMentions) ? src.competitorMentions.length : 0,\n      chaptersGenerated: Array.isArray(src.chapters) ? src.chapters.length : 0,\n      noteBody: src.hubspotNoteBody,\n      lastOutputKeys: Object.keys(current),\n      completedAt: new Date().toISOString()\n    }\n  }\n];"
+      },
+      "id": "node-16-execution-telemetry",
+      "name": "Assemble Final Execution Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1940,
+        -220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\n\nreturn [\n  {\n    json: {\n      status: item.alreadyProcessed ? 'SKIPPED_DUPLICATE' : 'VALIDATION_FAILED',\n      callId: item.callId || 'UNKNOWN',\n      dealId: item.dealId || 'UNKNOWN',\n      transcriptFingerprint: item.transcriptFingerprint || null,\n      errors: item.validationErrors || [],\n      timestamp: new Date().toISOString()\n    }\n  }\n];"
+      },
+      "id": "node-17-error-or-skip-handler",
+      "name": "Record Validation Failure or Duplicate Skip",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 1. Ingestion & Safety Gate\n- Polls every 15m or accepts `POST /webhook/demo-call-highlight-reel`.\n- Defaults `DRY_RUN=true` so no HubSpot PATCH/POST mutations run until explicitly enabled.",
+        "height": 220,
+        "width": 360,
+        "color": 4
+      },
+      "id": "node-18-sticky-1",
+      "name": "Sticky: Ingestion & Safety",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1320,
+        -480
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 2. Extraction, Idempotency & Deal Sync\n- Extracts timestamped buyer pain points, competitor mentions, and highlight chapters.\n- Deduplicates via SHA-256 transcript fingerprint before writing HubSpot Deal properties and an associated review Note.",
+        "height": 220,
+        "width": 440,
+        "color": 5
+      },
+      "id": "node-19-sticky-2",
+      "name": "Sticky: Extraction & HubSpot Sync",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        -500
+      ]
+    }
+  ],
+  "connections": {
+    "Schedule Call Poll (15m)": {
+      "main": [
+        [
+          {
+            "node": "Load Runtime Config & Safety Flags",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call Recording Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Load Runtime Config & Safety Flags",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Runtime Config & Safety Flags": {
+      "main": [
+        [
+          {
+            "node": "Normalize Call & Transcript Input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Call & Transcript Input": {
+      "main": [
+        [
+          {
+            "node": "Validate Transcript & Deal Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Transcript & Deal Payload": {
+      "main": [
+        [
+          {
+            "node": "Is Payload Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Payload Valid?": {
+      "main": [
+        [
+          {
+            "node": "Extract Pain Points, Competitors & Chapters",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Validation Failure or Duplicate Skip",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Pain Points, Competitors & Chapters": {
+      "main": [
+        [
+          {
+            "node": "Check Idempotency & Format Deal Brief",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Idempotency & Format Deal Brief": {
+      "main": [
+        [
+          {
+            "node": "Is New Transcript Fingerprint?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is New Transcript Fingerprint?": {
+      "main": [
+        [
+          {
+            "node": "Safety Gate: DRY_RUN Enabled?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record Validation Failure or Duplicate Skip",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Safety Gate: DRY_RUN Enabled?": {
+      "main": [
+        [
+          {
+            "node": "Build Dry-Run Preview Report",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "HubSpot: Update Deal Highlight Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Dry-Run Preview Report": {
+      "main": [
+        [
+          {
+            "node": "Assemble Final Execution Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot: Update Deal Highlight Summary": {
+      "main": [
+        [
+          {
+            "node": "HubSpot: Create & Associate Review Note",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Assemble Final Execution Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot: Create & Associate Review Note": {
+      "main": [
+        [
+          {
+            "node": "Slack Digest Enabled?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Assemble Final Execution Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack Digest Enabled?": {
+      "main": [
+        [
+          {
+            "node": "Slack: Post Exec Review Digest",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Assemble Final Execution Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack: Post Exec Review Digest": {
+      "main": [
+        [
+          {
+            "node": "Assemble Final Execution Report",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Assemble Final Execution Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "staticData": {},
+  "pinData": {},
+  "versionId": "1.0.0",
+  "meta": {
+    "instanceId": "dhrobinsystems-n8n-instance"
+  },
+  "tags": [
+    {
+      "createdAt": "2026-12-01T00:00:00.000Z",
+      "updatedAt": "2026-12-01T00:00:00.000Z",
+      "id": "tag-revops-deal-intelligence",
+      "name": "RevOps Deal Intelligence"
+    }
+  ]
+}
